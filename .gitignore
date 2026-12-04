@@ -1,0 +1,11 @@
+# whisper.cpp binaries downloaded from this repo's releases
+whisper-bin/
+
+# transcripts and recordings, if you run the script from inside the repo
+*.transcript.md
+*.transcript.json
+*.mkv
+*.mp4
+
+__pycache__/
+.venv/

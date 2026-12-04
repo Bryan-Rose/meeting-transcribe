@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "faster-whisper>=1.1",
+#   "imageio-ffmpeg>=0.5",
+#   "openvino-genai>=2025.1; sys_platform == 'win32'",
+# ]
+# ///
+"""
+Transcribe a two-track OBS meeting recording into an LLM-ready transcript.
+
+  Track 1 = your microphone      -> labelled with your name (--me)
+  Track 2 = desktop audio        -> other participants ("Remote", or
+                                    "Speaker 1/2/..." with --diarize)
+
+Each track is transcribed separately (locally, no API), then the two are merged
+on a shared timeline into:
+
+  <recording>.transcript.md    timestamped, speaker-labelled; give this to the LLM
+  <recording>.transcript.json  the same utterances as structured data
+
+Engines (picked automatically; override with --engine):
+  whisper.cpp     if whisper-cli is found. Built with Vulkan, it uses AMD/Intel GPUs.
+  openvino        if an Intel GPU is found (installed automatically on Windows).
+  faster-whisper  otherwise, on the CPU.
+
+Usage
+  uv run meeting_transcribe.py ~/Videos/2026-12-02_10-00-00.mkv
+  uv run meeting_transcribe.py --watch ~/Videos            # process new recordings as they finish
+  HF_TOKEN=hf_xxx uv run --with pyannote.audio meeting_transcribe.py --diarize rec.mkv
+
+Uses ffmpeg from PATH if present, otherwise the copy bundled with imageio-ffmpeg
+(so nothing needs installing system-wide, e.g. on a locked-down Windows laptop).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".m4a", ".mka"}
+SAMPLE_RATE = 16000
+
+
+# --------------------------------------------------------------------------- data
+
+
+@dataclass
+class Word:
+    start: float
+    end: float
+    text: str
+
+
+@dataclass
+class Utterance:
+    start: float
+    end: float
+    speaker: str
+    text: str
+    source: str = ""  # "mic" or "desktop"
+    words: list[Word] = field(default_factory=list, repr=False)
+
+
+# --------------------------------------------------------------------------- audio
+
+
+def run(cmd: list[str]) -> str:
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed:\n{res.stderr.strip()[-2000:]}")
+    return res.stdout
+
+
+def ffmpeg_exe() -> str:
+    """System ffmpeg if installed, else the static build shipped in the imageio-ffmpeg wheel."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def probe(path: Path) -> tuple[int, float]:
+    """(number of audio tracks, duration in seconds), read with PyAV (installed with faster-whisper)."""
+    import av
+
+    with av.open(str(path)) as c:
+        duration = c.duration / av.time_base if c.duration else 0.0
+        return len(c.streams.audio), duration
+
+
+def extract_track(src: Path, track_number: int, dest: Path) -> Path:
+    """Extract audio track N (1-based, as OBS numbers them) to 16 kHz mono WAV."""
+    run([ffmpeg_exe(), "-nostdin", "-y", "-v", "error", "-i", str(src),
+         "-map", f"0:a:{track_number - 1}", "-ac", "1", "-ar", str(SAMPLE_RATE),
+         "-c:a", "pcm_s16le", str(dest)])
+    return dest
+
+
+def load_wav(path: Path):
+    """Read a 16 kHz mono 16-bit WAV (as written by extract_track) into float32 samples."""
+    import numpy as np
+
+    with wave.open(str(path), "rb") as wf:
+        frames = wf.readframes(wf.getnframes())
+    return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def write_wav(path: Path, audio) -> None:
+    import numpy as np
+
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm.tobytes())
+
+
+# --------------------------------------------------------------------------- speech detection (shared)
+#
+# Each track is silent much of the time (you're quiet while others talk), and Whisper
+# tends to invent text in silence. So for every engine we find the speech with Silero
+# VAD, transcribe only the speech (glued together), then map times back to the recording.
+
+
+@dataclass
+class Piece:
+    """A run of speech regions glued together, plus how to map its times back."""
+    audio: object                      # np.ndarray of the concatenated speech
+    regions: list[tuple[int, int]]     # (start_sample, end_sample) in the original track
+
+    def to_original(self, t: float, is_end: bool = False) -> float:
+        """Convert a time inside the glued audio to a time in the original track."""
+        sample = t * SAMPLE_RATE
+        consumed = 0
+        for i, (s, e) in enumerate(self.regions):
+            length = e - s
+            last = i == len(self.regions) - 1
+            if sample < consumed + length or (is_end and sample <= consumed + length) or last:
+                return round((s + min(sample - consumed, length)) / SAMPLE_RATE, 2)
+            consumed += length
+        return 0.0
+
+
+def speech_pieces(audio, max_piece_seconds: float) -> list[Piece]:
+    import numpy as np
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    regions = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=500, speech_pad_ms=400))
+    pieces, current, length = [], [], 0
+    limit = int(max_piece_seconds * SAMPLE_RATE)
+    for r in regions:
+        n = r["end"] - r["start"]
+        if current and length + n > limit:
+            pieces.append(current)
+            current, length = [], 0
+        current.append((r["start"], r["end"]))
+        length += n
+    if current:
+        pieces.append(current)
+    return [Piece(np.concatenate([audio[s:e] for s, e in p]), p) for p in pieces]
+
+
+def remap(utts: list[Utterance], piece: Piece) -> list[Utterance]:
+    for u in utts:
+        u.start, u.end = piece.to_original(u.start), piece.to_original(u.end, is_end=True)
+        for w in u.words:
+            w.start, w.end = piece.to_original(w.start), piece.to_original(w.end, is_end=True)
+    return utts
+
+
+# --------------------------------------------------------------------------- engines
+#
+# Every engine turns a 16 kHz float32 array into utterances (times relative to that
+# array). Engine-specific knobs live here; everything else is shared.
+
+
+class Engine:
+    name = "base"
+    max_piece_seconds = 600.0  # how much glued speech to hand the engine at once
+
+    def transcribe_array(self, audio) -> list[Utterance]:
+        raise NotImplementedError
+
+    def transcribe(self, wav: Path, speaker: str, source: str) -> list[Utterance]:
+        audio = load_wav(wav)
+        pieces = speech_pieces(audio, self.max_piece_seconds)
+        total = sum(len(p.audio) for p in pieces) / SAMPLE_RATE
+        print(f"  {total / 60:.1f} min of speech found in {len(audio) / SAMPLE_RATE / 60:.1f} min of audio",
+              flush=True)
+        out: list[Utterance] = []
+        for piece in pieces:
+            utts = remap(self.transcribe_array(piece.audio), piece)
+            for u in utts:
+                u.speaker, u.source = speaker, source
+                print(f"  [{source}] {fmt_ts(u.start)} {u.text[:70]}", flush=True)
+            out.extend(utts)
+        return out
+
+
+class FasterWhisperEngine(Engine):
+    """CPU everywhere (NVIDIA GPU if present). No extra downloads besides the model."""
+    name = "faster-whisper"
+    default_model = "large-v3-turbo"
+
+    def __init__(self, model, device, compute_type, language, prompt, hotwords):
+        from faster_whisper import WhisperModel
+
+        model = model or self.default_model
+        device = device if device in ("cpu", "cuda") else "auto"
+        print(f"Loading faster-whisper model '{model}' ...", flush=True)
+        self.model = WhisperModel(model, device=device, compute_type=compute_type)
+        if self.model.model.device == "cuda":
+            # An NVIDIA GPU can be detected even when the CUDA libraries Whisper needs
+            # (cuBLAS 12, cuDNN 9) are missing; that only fails once it runs. Test now.
+            try:
+                import numpy as np
+                list(self.model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en")[0])
+            except Exception as e:
+                if device == "cuda":
+                    raise
+                print(f"GPU found but unusable ({str(e).splitlines()[0]}); falling back to CPU.", flush=True)
+                self.model = WhisperModel(model, device="cpu",
+                                          compute_type="auto" if compute_type == "auto" else "int8")
+        m = self.model.model
+        print(f"Engine: faster-whisper on {m.device.upper()} ({m.compute_type})", flush=True)
+        self.kw = dict(language=language, initial_prompt=prompt, hotwords=hotwords)
+
+    def transcribe_array(self, audio):
+        segments, _ = self.model.transcribe(
+            audio, word_timestamps=True, vad_filter=False,  # VAD already done
+            condition_on_previous_text=False, **self.kw)
+        out = []
+        for seg in segments:
+            if seg.text.strip():
+                words = [Word(w.start, w.end, w.word) for w in (seg.words or [])]
+                out.append(Utterance(seg.start, seg.end, "", seg.text.strip(), "", words))
+        return out
+
+
+class WhisperCppEngine(Engine):
+    """whisper.cpp's whisper-cli. Built with Vulkan, it runs on AMD (and Intel) GPUs."""
+    name = "whisper.cpp"
+    default_model = "large-v3-turbo"
+    max_piece_seconds = 1800.0  # each piece is one process launch + model load
+
+    def __init__(self, exe: str, model, device, language, prompt, hotwords, threads):
+        self.exe = exe
+        self.model_path = self._resolve_model(model or self.default_model)
+        self.language = language or "auto"
+        # whisper.cpp has no separate hotwords option; fold them into the prompt.
+        self.prompt = " ".join(x for x in (prompt, hotwords) if x) or None
+        self.no_gpu = device == "cpu"
+        self.threads = threads or max(1, min(8, (os.cpu_count() or 4)))
+        self._reported = False
+        print(f"Engine: whisper.cpp ({exe}) with model {Path(self.model_path).name}", flush=True)
+
+    @staticmethod
+    def _resolve_model(model: str) -> str:
+        p = Path(model).expanduser()
+        if p.suffix == ".bin" and p.exists():
+            return str(p)
+        from huggingface_hub import hf_hub_download
+
+        fname = model if model.startswith("ggml-") else f"ggml-{model}.bin"
+        print(f"Fetching {fname} (first run only) ...", flush=True)
+        return hf_hub_download("ggerganov/whisper.cpp", fname)
+
+    def transcribe_array(self, audio):
+        with tempfile.TemporaryDirectory(prefix="mtx_cpp_") as tmp:
+            wav = Path(tmp) / "speech.wav"
+            write_wav(wav, audio)
+            cmd = [self.exe, "-m", self.model_path, "-f", str(wav), "-l", self.language,
+                   "-ojf", "-of", str(Path(tmp) / "out"), "-mc", "0", "-t", str(self.threads)]
+            if self.prompt:
+                cmd += ["--prompt", self.prompt]
+            if self.no_gpu:
+                cmd += ["-ng"]
+            res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            if res.returncode != 0:
+                raise RuntimeError(f"whisper-cli failed:\n{res.stderr.strip()[-2000:]}")
+            if not self._reported:
+                gpus = list(dict.fromkeys(re.findall(r"using (\S+) backend", res.stderr)))
+                if gpus:
+                    print(f"  whisper.cpp is using the GPU ({', '.join(gpus)})", flush=True)
+                else:
+                    why = "disabled by --device cpu" if self.no_gpu else \
+                        "none found; check this is a Vulkan build and that `vulkaninfo --summary` lists your GPU"
+                    print(f"  whisper.cpp is using the CPU (GPU {why})", flush=True)
+                self._reported = True
+            data = json.loads((Path(tmp) / "out.json").read_text(encoding="utf-8", errors="replace"))
+        return parse_whisper_cpp_json(data)
+
+
+def parse_whisper_cpp_json(data: dict) -> list[Utterance]:
+    out = []
+    for seg in data.get("transcription", []):
+        text = seg.get("text", "").strip()
+        if not text:
+            continue
+        words: list[Word] = []
+        for tok in seg.get("tokens", []):
+            t = tok.get("text", "")
+            off = tok.get("offsets")
+            if (t.startswith("[_") and t.endswith("]")) or not off:  # special/timestamp tokens
+                continue
+            if not words or t.startswith(" "):
+                words.append(Word(off["from"] / 1000, off["to"] / 1000, t))
+            else:  # sub-word piece: extend the current word
+                words[-1].text += t
+                words[-1].end = off["to"] / 1000
+        o = seg["offsets"]
+        out.append(Utterance(o["from"] / 1000, o["to"] / 1000, "", text, "", words))
+    return out
+
+
+class OpenVinoEngine(Engine):
+    """Intel's OpenVINO GenAI: runs on Intel iGPUs (and NPUs), installed as a pip package."""
+    name = "openvino"
+    MODELS = {  # short names -> Intel's pre-converted models on Hugging Face
+        "distil-large-v3": "OpenVINO/distil-whisper-large-v3-int8-ov",  # English only, fast
+        "large-v3": "OpenVINO/whisper-large-v3-int8-ov",               # multilingual, slower
+        "tiny": "OpenVINO/whisper-tiny-int8-ov",
+    }
+
+    def __init__(self, model, device, language, prompt, hotwords):
+        import openvino_genai as ov_genai
+
+        if not model:
+            model = "distil-large-v3" if (language or "en") == "en" else "large-v3"
+        model_dir = self._resolve_model(model)
+        dev = openvino_device(device)
+        cache = Path.home() / ".cache" / "meeting_transcribe" / "ov_cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        print(f"Loading OpenVINO model '{model}' on {dev} (first load on GPU compiles; later loads are quicker) ...",
+              flush=True)
+        try:
+            self.pipe = ov_genai.WhisperPipeline(str(model_dir), dev, word_timestamps=True, CACHE_DIR=str(cache))
+            self.words = True
+        except Exception as e:  # some models lack the data needed for word timings
+            print(f"  word timestamps unavailable ({str(e).splitlines()[0]}); using segment times", flush=True)
+            self.pipe = ov_genai.WhisperPipeline(str(model_dir), dev, CACHE_DIR=str(cache))
+            self.words = False
+        print(f"Engine: OpenVINO on {dev}", flush=True)
+        self.kw = {"task": "transcribe", "return_timestamps": True}
+        if language:
+            self.kw["language"] = f"<|{language}|>"
+        if prompt:
+            self.kw["initial_prompt"] = prompt
+        if hotwords:
+            self.kw["hotwords"] = hotwords
+
+    @classmethod
+    def _resolve_model(cls, model: str) -> Path:
+        p = Path(model).expanduser()
+        if p.is_dir():
+            return p
+        from huggingface_hub import snapshot_download
+
+        repo = cls.MODELS.get(model, model)
+        if "/" not in repo:
+            raise SystemExit(f"Unknown OpenVINO model '{model}'. Use one of {sorted(cls.MODELS)}, "
+                             "a Hugging Face repo id, or a local folder of an exported model.")
+        print(f"Fetching {repo} (first run only) ...", flush=True)
+        return Path(snapshot_download(repo))
+
+    def transcribe_array(self, audio):
+        res = self.pipe.generate(audio, word_timestamps=self.words, **self.kw)
+        words = [Word(w.start_ts, w.end_ts, " " + w.word.strip()) for w in (getattr(res, "words", None) or [])]
+        out = []
+        chunks = list(res.chunks or [])
+        for i, ch in enumerate(chunks):
+            text = ch.text.strip()
+            if not text:
+                continue
+            end = ch.end_ts
+            if not end or end <= ch.start_ts:  # open-ended last segment: run to next one / end of audio
+                end = chunks[i + 1].start_ts if i + 1 < len(chunks) else len(audio) / SAMPLE_RATE
+            mine = [w for w in words if ch.start_ts - 0.05 <= w.start < end + 0.05]
+            out.append(Utterance(ch.start_ts, end, "", text, "", mine))
+        return out
+
+
+def openvino_device(requested: str) -> str:
+    import openvino as ov
+
+    available = ov.Core().available_devices
+    if requested and requested not in ("auto", "cpu", "cuda"):
+        return requested.upper()  # e.g. --device gpu / npu
+    if requested == "cpu":
+        return "CPU"
+    return "GPU" if any(d.startswith("GPU") for d in available) else "CPU"
+
+
+def find_whisper_cpp(explicit: str | None) -> str | None:
+    candidates = [explicit, os.environ.get("WHISPER_CPP"), shutil.which("whisper-cli")]
+    here = Path(__file__).resolve().parent
+    for sub in ("whisper.cpp/build/bin", "whisper.cpp/build/bin/Release", "whisper-bin", "."):
+        for name in ("whisper-cli", "whisper-cli.exe"):
+            candidates.append(str(here / sub / name))
+    for c in candidates:
+        if c and Path(c).expanduser().is_file():
+            return str(Path(c).expanduser())
+    if explicit:
+        raise SystemExit(f"whisper-cli not found at {explicit}")
+    return None
+
+
+def openvino_has_gpu() -> bool:
+    try:
+        import openvino as ov
+        return any(d.startswith("GPU") for d in ov.Core().available_devices)
+    except Exception:
+        return False
+
+
+def make_engine(args) -> Engine:
+    language = None if args.language == "auto" else args.language
+    engine = args.engine
+    exe = find_whisper_cpp(args.whisper_cpp) if engine in ("auto", "whisper.cpp") else None
+    if engine == "auto":
+        if exe:
+            engine = "whisper.cpp"
+        elif openvino_has_gpu():
+            engine = "openvino"
+        else:
+            engine = "faster-whisper"
+    if engine == "whisper.cpp":
+        if not exe:
+            raise SystemExit("--engine whisper.cpp needs whisper-cli: pass --whisper-cpp PATH or set WHISPER_CPP.")
+        return WhisperCppEngine(exe, args.model, args.device, language, args.prompt, args.hotwords, args.threads)
+    if engine == "openvino":
+        try:
+            return OpenVinoEngine(args.model, args.device, language, args.prompt, args.hotwords)
+        except ImportError:
+            raise SystemExit("--engine openvino needs openvino-genai: `uv run --with openvino-genai ...`")
+    return FasterWhisperEngine(args.model, args.device, args.compute_type, language, args.prompt, args.hotwords)
+
+
+# --------------------------------------------------------------------------- diarization (optional)
+
+
+def diarize(wav: Path, num_speakers: int | None, token: str | None) -> list[tuple[float, float, str]]:
+    """Return [(start, end, label)] speaker turns for the desktop track using pyannote."""
+    try:
+        import torch
+        from pyannote.audio import Pipeline
+    except ImportError:
+        sys.exit("--diarize needs pyannote.audio: run with `uv run --with pyannote.audio ...` "
+                 "or `pip install pyannote.audio`.")
+    if not token:
+        sys.exit("--diarize needs a Hugging Face token (set HF_TOKEN or pass --hf-token). "
+                 "Accept the model terms at https://huggingface.co/pyannote/speaker-diarization-community-1 first.")
+
+    print("Diarizing desktop track (identifying distinct remote voices) ...", flush=True)
+    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1", token=token)
+    if torch.cuda.is_available():
+        pipeline.to(torch.device("cuda"))
+
+    # Hand pyannote the waveform directly rather than a path, which avoids
+    # depending on its optional audio-decoding backend.
+    waveform = torch.from_numpy(load_wav(wav)).unsqueeze(0)
+
+    kwargs = {"num_speakers": num_speakers} if num_speakers else {}
+    output = pipeline({"waveform": waveform, "sample_rate": SAMPLE_RATE}, **kwargs)
+    annotation = getattr(output, "exclusive_speaker_diarization", None) or \
+        getattr(output, "speaker_diarization", output)
+
+    # Relabel SPEAKER_00, SPEAKER_01... as Speaker 1, 2... in order of first appearance.
+    turns, names = [], {}
+    for turn, _, label in annotation.itertracks(yield_label=True):
+        names.setdefault(label, f"Speaker {len(names) + 1}")
+        turns.append((turn.start, turn.end, names[label]))
+    return sorted(turns)
+
+
+def speaker_at(start: float, end: float, turns: list[tuple[float, float, str]], default: str) -> str:
+    best, best_overlap, best_dist = default, 0.0, float("inf")
+    mid = (start + end) / 2
+    for t0, t1, label in turns:
+        overlap = min(end, t1) - max(start, t0)
+        if overlap > best_overlap:
+            best, best_overlap = label, overlap
+        elif best_overlap == 0:
+            dist = 0 if t0 <= mid <= t1 else min(abs(mid - t0), abs(mid - t1))
+            if dist < best_dist:
+                best, best_dist = label, dist
+    return best
+
+
+def split_by_speaker(utts: list[Utterance], turns, default: str) -> list[Utterance]:
+    """Re-split Whisper segments at word level wherever the diarized speaker changes."""
+    out: list[Utterance] = []
+    for u in utts:
+        if not u.words:
+            u.speaker = speaker_at(u.start, u.end, turns, default)
+            out.append(u)
+            continue
+        cur: Utterance | None = None
+        for w in u.words:
+            spk = speaker_at(w.start, w.end, turns, default)
+            if cur is None or spk != cur.speaker:
+                if cur:
+                    out.append(cur)
+                cur = Utterance(w.start, w.end, spk, "", u.source, [])
+            cur.words.append(w)
+            cur.end = w.end
+        if cur:
+            out.append(cur)
+    for u in out:
+        if u.words:
+            u.text = "".join(w.text for w in u.words).strip()
+    return [u for u in out if u.text]
+
+
+# --------------------------------------------------------------------------- merging
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9']+", text.lower()))
+
+
+def drop_bleed(mic: list[Utterance], desktop: list[Utterance], threshold: float = 0.6) -> list[Utterance]:
+    """
+    If you're on speakers instead of headphones, your mic also picks up the other
+    people, so their words appear twice. Drop mic utterances that closely match
+    what the desktop track says at the same moment.
+    """
+    kept, dropped = [], 0
+    for m in mic:
+        nearby = " ".join(d.text for d in desktop if d.start < m.end + 2 and d.end > m.start - 2)
+        a, b = _norm(m.text), _norm(nearby)
+        if a and b:
+            sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+            # share of the mic text found in the desktop text
+            matched = sum(blk.size for blk in sm.get_matching_blocks())
+            if matched / len(a) >= threshold:
+                dropped += 1
+                continue
+        kept.append(m)
+    if dropped:
+        print(f"Removed {dropped} mic segment(s) that were echoes of desktop audio.", flush=True)
+    return kept
+
+
+def build_turns(utts: list[Utterance], max_gap: float = 4.0, max_len: float = 60.0) -> list[Utterance]:
+    """Merge consecutive same-speaker utterances into paragraphs (fewer tokens, easier reading)."""
+    turns: list[Utterance] = []
+    for u in sorted(utts, key=lambda x: (x.start, x.end)):
+        last = turns[-1] if turns else None
+        if (last and last.speaker == u.speaker and u.start - last.end <= max_gap
+                and u.start - last.start <= max_len):
+            last.text = f"{last.text} {u.text}"
+            last.end = max(last.end, u.end)
+        else:
+            turns.append(Utterance(u.start, u.end, u.speaker, u.text, u.source))
+    return turns
+
+
+# --------------------------------------------------------------------------- output
+
+
+def fmt_ts(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def render_markdown(recording: Path, turns: list[Utterance], me: str,
+                    remote_speakers: list[str], diarized: bool, duration: float) -> str:
+    recorded = dt.datetime.fromtimestamp(recording.stat().st_mtime - duration)
+    if diarized:
+        others = ", ".join(remote_speakers) or "none detected"
+        remote_note = (f"{others}: other participants, from desktop audio. Labels come from "
+                       "voice clustering; real names are unknown, so infer them from context "
+                       "if needed. Labels can occasionally be wrong for short interjections.")
+    else:
+        label = remote_speakers[0] if remote_speakers else "Remote"
+        remote_note = (f"{label}: everyone else on the call (desktop audio). Several different "
+                       "people may share this label; use context to tell them apart.")
+
+    lines = [
+        f"# Meeting transcript: {recording.stem}",
+        "",
+        f"- Recorded: {recorded:%Y-%m-%d %H:%M}",
+        f"- Duration: {fmt_ts(duration)}",
+        f"- Speakers:",
+        f"  - {me}: the person who recorded this meeting (their microphone).",
+        f"  - {remote_note}",
+        "- Format: `[HH:MM:SS] Speaker: text`, timestamps measured from the start of the recording.",
+        "- Automatically transcribed: expect occasional misheard words, especially names and jargon.",
+        "",
+        "---",
+        "",
+    ]
+    for t in turns:
+        lines.append(f"[{fmt_ts(t.start)}] {t.speaker}: {t.text}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- pipeline
+
+
+def process(recording: Path, args, transcriber: Engine) -> Path:
+    recording = recording.expanduser().resolve()
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else recording.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_path = out_dir / f"{recording.stem}.transcript.md"
+    json_path = out_dir / f"{recording.stem}.transcript.json"
+
+    n, duration = probe(recording)
+    needed = max(args.mic_track, args.desktop_track)
+    if n < needed:
+        raise RuntimeError(
+            f"{recording.name} has {n} audio track(s), need at least {needed}. In OBS: "
+            "Settings > Output > Recording, set Output Mode to Advanced, tick Audio Tracks 1 and 2, "
+            "and record to MKV or MP4 (not FLV).")
+
+    print(f"\n=== {recording.name} ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="mtx_") as tmp:
+        mic_wav = extract_track(recording, args.mic_track, Path(tmp) / "mic.wav")
+        desk_wav = extract_track(recording, args.desktop_track, Path(tmp) / "desktop.wav")
+
+        print(f"Transcribing track {args.mic_track} (mic -> {args.me}) ...", flush=True)
+        mic = transcriber.transcribe(mic_wav, args.me, "mic")
+        print(f"Transcribing track {args.desktop_track} (desktop -> others) ...", flush=True)
+        desktop = transcriber.transcribe(desk_wav, args.others, "desktop")
+
+        if args.diarize:
+            token = args.hf_token or os.environ.get("HF_TOKEN")
+            turns = diarize(desk_wav, args.num_speakers, token)
+            desktop = split_by_speaker(desktop, turns, default=args.others)
+
+    if not args.keep_echo:
+        mic = drop_bleed(mic, desktop)
+
+    remote_speakers = sorted({u.speaker for u in desktop},
+                             key=lambda s: (len(s), s))  # Speaker 2 before Speaker 10
+    turns = build_turns(mic + desktop)
+
+    md_path.write_text(render_markdown(recording, turns, args.me, remote_speakers,
+                                       args.diarize, duration), encoding="utf-8")
+    json_path.write_text(json.dumps({
+        "recording": str(recording),
+        "duration_seconds": round(duration, 2),
+        "speakers": {"me": args.me, "remote": remote_speakers},
+        "utterances": [{k: (round(v, 2) if isinstance(v, float) else v)
+                        for k, v in asdict(u).items() if k != "words"} for u in turns],
+    }, indent=2), encoding="utf-8")
+    print(f"Wrote {md_path}", flush=True)
+    return md_path
+
+
+def watch(folder: Path, args, transcriber: Engine, settle: float = 30.0, interval: float = 10.0):
+    """Poll an OBS output folder; transcribe each new recording once it stops growing."""
+    folder = folder.expanduser().resolve()
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else folder
+    print(f"Watching {folder} for new recordings (Ctrl+C to stop) ...", flush=True)
+    sizes: dict[Path, int] = {}
+    failed: set[Path] = set()
+    while True:
+        for f in sorted(folder.iterdir()):
+            if f.suffix.lower() not in VIDEO_EXTS or f in failed:
+                continue
+            if (out_dir / f"{f.stem}.transcript.md").exists():
+                continue
+            st = f.stat()
+            stable = sizes.get(f) == st.st_size and time.time() - st.st_mtime > settle
+            sizes[f] = st.st_size
+            if not stable:
+                continue
+            try:
+                process(f, args, transcriber)
+            except Exception as e:  # keep watching even if one file is bad
+                print(f"!! {f.name}: {e}", file=sys.stderr, flush=True)
+                failed.add(f)
+        time.sleep(interval)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("recordings", nargs="*", type=Path, help="OBS recording(s) to transcribe")
+    p.add_argument("--watch", type=Path, metavar="DIR", help="keep running and transcribe new recordings in DIR")
+    p.add_argument("--me", default="Bryan", help="label for your mic track (default: %(default)s)")
+    p.add_argument("--others", default="Remote", help="label for desktop audio without --diarize (default: %(default)s)")
+    p.add_argument("--mic-track", type=int, default=1, help="OBS track number of your mic (default: %(default)s)")
+    p.add_argument("--desktop-track", type=int, default=2, help="OBS track number of desktop audio (default: %(default)s)")
+    p.add_argument("--engine", default="auto", choices=["auto", "whisper.cpp", "openvino", "faster-whisper"],
+                   help="auto: whisper.cpp if whisper-cli is found, else OpenVINO if an Intel GPU is found, "
+                        "else faster-whisper on CPU")
+    p.add_argument("--model", help="model name (defaults per engine: large-v3-turbo for whisper.cpp and "
+                                    "faster-whisper, distil-large-v3 for OpenVINO), or a local model path")
+    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "gpu", "npu"],
+                   help="cpu forces CPU; gpu/npu pick the OpenVINO device (default: %(default)s)")
+    p.add_argument("--whisper-cpp", metavar="PATH", help="path to whisper-cli (or set WHISPER_CPP)")
+    p.add_argument("--threads", type=int, help="CPU threads for whisper.cpp")
+    p.add_argument("--compute-type", default="auto", help="faster-whisper only, e.g. int8")
+    p.add_argument("--language", default="en", help="language code, or 'auto' to detect (default: %(default)s)")
+    p.add_argument("--prompt", help="context to prime spelling, e.g. 'Liaison, Outcomes CRM, OpenSpec, PR review'")
+    p.add_argument("--hotwords", help="comma-separated names/terms to bias toward")
+    p.add_argument("--diarize", action="store_true", help="split desktop audio into Speaker 1/2/... (needs pyannote.audio + HF_TOKEN)")
+    p.add_argument("--num-speakers", type=int, help="exact number of remote speakers, if known (improves --diarize)")
+    p.add_argument("--hf-token", help="Hugging Face token (or set HF_TOKEN)")
+    p.add_argument("--keep-echo", action="store_true", help="don't remove mic segments that duplicate desktop audio")
+    p.add_argument("--out-dir", help="where to write transcripts (default: next to the recording)")
+    args = p.parse_args()
+
+    # Windows consoles/redirects may not be UTF-8; never crash on printing transcript text.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except AttributeError:
+            pass
+
+    if not args.recordings and not args.watch:
+        p.error("give one or more recordings, or --watch DIR")
+
+    transcriber = make_engine(args)
+    rc = 0
+    for rec in args.recordings:
+        try:
+            process(rec, args, transcriber)
+        except Exception as e:
+            print(f"!! {rec}: {e}", file=sys.stderr)
+            rc = 1
+    if args.watch:
+        try:
+            watch(args.watch, args, transcriber)
+        except KeyboardInterrupt:
+            pass
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,149 @@
+# Builds whisper.cpp's whisper-cli with Vulkan GPU support for Linux and Windows,
+# and publishes both as assets on a GitHub release of this repo.
+#
+# Run it from the Actions tab ("Run workflow"). Leave the version empty to build
+# whisper.cpp's latest release. Re-run whenever you want a newer whisper.cpp.
+
+name: Build whisper.cpp (Vulkan)
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_ref:
+        description: "whisper.cpp tag to build (e.g. v1.9.5). Empty = latest release."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  # Same Vulkan SDK version llama.cpp's release builds use; bump when needed.
+  VULKAN_VERSION: 1.4.357.0
+  # One self-contained program, portable CPU code, no OpenMP runtime dependency.
+  COMMON_CMAKE_ARGS: >-
+    -DCMAKE_BUILD_TYPE=Release
+    -DGGML_VULKAN=ON
+    -DGGML_NATIVE=OFF
+    -DGGML_OPENMP=OFF
+    -DBUILD_SHARED_LIBS=OFF
+    -DWHISPER_BUILD_TESTS=OFF
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+    steps:
+      - id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.whisper_ref }}
+        run: |
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref=$(gh release view --repo ggml-org/whisper.cpp --json tagName --jq .tagName)
+          fi
+          echo "Building whisper.cpp $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: resolve
+    # Built on Ubuntu 24.04 (glibc 2.39), so it runs on Fedora 40 and newer.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential cmake git glslc libvulkan-dev spirv-headers
+
+      - name: Get whisper.cpp
+        run: git clone --depth 1 --branch "${{ needs.resolve.outputs.ref }}" https://github.com/ggml-org/whisper.cpp src
+
+      - name: Build
+        run: |
+          cmake -S src -B build $COMMON_CMAKE_ARGS
+          cmake --build build -j "$(nproc)" --target whisper-cli
+
+      - name: Smoke test
+        run: |
+          ./build/bin/whisper-cli --help > /dev/null
+          ldd ./build/bin/whisper-cli
+
+      - name: Package
+        run: |
+          mkdir whisper-bin
+          cp build/bin/whisper-cli whisper-bin/
+          cp src/LICENSE whisper-bin/LICENSE-whisper.cpp
+          echo "${{ needs.resolve.outputs.ref }}" > whisper-bin/VERSION
+          tar -czf whisper-cli-vulkan-linux-x64.tar.gz whisper-bin
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: whisper-cli-vulkan-linux-x64.tar.gz
+
+  windows:
+    needs: resolve
+    runs-on: windows-2025
+    steps:
+      - name: Install Vulkan SDK (build machine only; users just need a GPU driver)
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Get whisper.cpp
+        run: git clone --depth 1 --branch "${{ needs.resolve.outputs.ref }}" https://github.com/ggml-org/whisper.cpp src
+
+      - name: Build
+        # Static MSVC runtime, so the laptop doesn't need the Visual C++ redistributable.
+        run: |
+          $cmakeArgs = $env:COMMON_CMAKE_ARGS -split ' '
+          cmake -S src -B build @cmakeArgs `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS --target whisper-cli
+
+      - name: Smoke test
+        run: |
+          .\build\bin\Release\whisper-cli.exe --help > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package
+        run: |
+          New-Item -ItemType Directory whisper-bin | Out-Null
+          Copy-Item build\bin\Release\whisper-cli.exe whisper-bin\
+          Copy-Item src\LICENSE whisper-bin\LICENSE-whisper.cpp
+          Set-Content whisper-bin\VERSION "${{ needs.resolve.outputs.ref }}"
+          Compress-Archive -Path whisper-bin -DestinationPath whisper-cli-vulkan-windows-x64.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: whisper-cli-vulkan-windows-x64.zip
+
+  release:
+    needs: [resolve, linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ needs.resolve.outputs.ref }}
+        run: |
+          tag="whisper.cpp-$REF"
+          files="whisper-cli-vulkan-linux-x64.tar.gz whisper-cli-vulkan-windows-x64.zip"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" $files --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" $files --repo "$GITHUB_REPOSITORY" --latest \
+              --title "whisper.cpp $REF (Vulkan)" \
+              --notes "whisper-cli from [whisper.cpp $REF](https://github.com/ggml-org/whisper.cpp/releases/tag/$REF), built with Vulkan GPU support. Extract next to meeting_transcribe.py; the script finds the whisper-bin folder automatically."
+          fi
