@@ -14,6 +14,10 @@ Transcribe a two-track OBS meeting recording into an LLM-ready transcript.
   Track 2 = desktop audio        -> other participants ("Remote", or
                                     "Speaker 1/2/..." with --diarize)
 
+A recording with only one audio track is detected automatically and transcribed
+in single-track mode: everyone, you included, is labelled "Speaker" (or
+"Speaker 1/2/..." with --diarize).
+
 Each track is transcribed separately (locally, no API), then the two are merged
 on a shared timeline into:
 
@@ -52,6 +56,7 @@ from pathlib import Path
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".m4a", ".mka"}
 SAMPLE_RATE = 16000
+SINGLE_TRACK_LABEL = "Speaker"  # label for a one-track recording, where everyone is mixed together
 
 
 # --------------------------------------------------------------------------- data
@@ -70,7 +75,7 @@ class Utterance:
     end: float
     speaker: str
     text: str
-    source: str = ""  # "mic" or "desktop"
+    source: str = ""  # "mic", "desktop" or "single"
     words: list[Word] = field(default_factory=list, repr=False)
 
 
@@ -455,7 +460,7 @@ def make_engine(args) -> Engine:
 
 
 def diarize(wav: Path, num_speakers: int | None, token: str | None) -> list[tuple[float, float, str]]:
-    """Return [(start, end, label)] speaker turns for the desktop track using pyannote."""
+    """Return [(start, end, label)] speaker turns for the desktop (or only) track using pyannote."""
     try:
         import torch
         from pyannote.audio import Pipeline
@@ -466,7 +471,7 @@ def diarize(wav: Path, num_speakers: int | None, token: str | None) -> list[tupl
         sys.exit("--diarize needs a Hugging Face token (set HF_TOKEN or pass --hf-token). "
                  "Accept the model terms at https://huggingface.co/pyannote/speaker-diarization-community-1 first.")
 
-    print("Diarizing desktop track (identifying distinct remote voices) ...", flush=True)
+    print("Diarizing (identifying distinct voices) ...", flush=True)
     pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1", token=token)
     if torch.cuda.is_available():
         pipeline.to(torch.device("cuda"))
@@ -579,18 +584,24 @@ def fmt_ts(seconds: float) -> str:
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def render_markdown(recording: Path, turns: list[Utterance], me: str,
-                    remote_speakers: list[str], diarized: bool, duration: float) -> str:
+def render_markdown(recording: Path, turns: list[Utterance], me: str, remote_speakers: list[str],
+                    diarized: bool, duration: float, single: bool = False) -> str:
     recorded = dt.datetime.fromtimestamp(recording.stat().st_mtime - duration)
+    if single:
+        who, source = ("participants, including the person who recorded this meeting",
+                       "a single mixed audio track")
+    else:
+        who, source = "other participants", "desktop audio"
     if diarized:
         others = ", ".join(remote_speakers) or "none detected"
-        remote_note = (f"{others}: other participants, from desktop audio. Labels come from "
+        remote_note = (f"{others}: {who}, from {source}. Labels come from "
                        "voice clustering; real names are unknown, so infer them from context "
                        "if needed. Labels can occasionally be wrong for short interjections.")
     else:
-        label = remote_speakers[0] if remote_speakers else "Remote"
-        remote_note = (f"{label}: everyone else on the call (desktop audio). Several different "
+        label = remote_speakers[0] if remote_speakers else (SINGLE_TRACK_LABEL if single else "Remote")
+        remote_note = (f"{label}: all {who} ({source}). Several different "
                        "people may share this label; use context to tell them apart.")
+    speakers = [] if single else [f"  - {me}: the person who recorded this meeting (their microphone)."]
 
     lines = [
         f"# Meeting transcript: {recording.stem}",
@@ -598,7 +609,7 @@ def render_markdown(recording: Path, turns: list[Utterance], me: str,
         f"- Recorded: {recorded:%Y-%m-%d %H:%M}",
         f"- Duration: {fmt_ts(duration)}",
         f"- Speakers:",
-        f"  - {me}: the person who recorded this meeting (their microphone).",
+        *speakers,
         f"  - {remote_note}",
         "- Format: `[HH:MM:SS] Speaker: text`, timestamps measured from the start of the recording.",
         "- Automatically transcribed: expect occasional misheard words, especially names and jargon.",
@@ -623,8 +634,10 @@ def process(recording: Path, args, transcriber: Engine) -> Path:
     json_path = out_dir / f"{recording.stem}.transcript.json"
 
     n, duration = probe(recording)
+    # One track: everyone (you included) is mixed together, so there's no mic/desktop split.
+    single = n == 1
     needed = max(args.mic_track, args.desktop_track)
-    if n < needed:
+    if not single and n < needed:
         raise RuntimeError(
             f"{recording.name} has {n} audio track(s), need at least {needed}. In OBS: "
             "Settings > Output > Recording, set Output Mode to Advanced, tick Audio Tracks 1 and 2, "
@@ -632,20 +645,27 @@ def process(recording: Path, args, transcriber: Engine) -> Path:
 
     print(f"\n=== {recording.name} ===", flush=True)
     with tempfile.TemporaryDirectory(prefix="mtx_") as tmp:
-        mic_wav = extract_track(recording, args.mic_track, Path(tmp) / "mic.wav")
-        desk_wav = extract_track(recording, args.desktop_track, Path(tmp) / "desktop.wav")
+        if single:
+            print(f"Only 1 audio track: single-track mode. All speech is labelled '{SINGLE_TRACK_LABEL}' "
+                  "(--me, --others, --mic-track and --desktop-track are not used).", flush=True)
+            track, label, source = 1, SINGLE_TRACK_LABEL, "single"
+            mic = []
+        else:
+            track, label, source = args.desktop_track, args.others, "desktop"
+            mic_wav = extract_track(recording, args.mic_track, Path(tmp) / "mic.wav")
+            print(f"Transcribing track {args.mic_track} (mic -> {args.me}) ...", flush=True)
+            mic = transcriber.transcribe(mic_wav, args.me, "mic")
 
-        print(f"Transcribing track {args.mic_track} (mic -> {args.me}) ...", flush=True)
-        mic = transcriber.transcribe(mic_wav, args.me, "mic")
-        print(f"Transcribing track {args.desktop_track} (desktop -> others) ...", flush=True)
-        desktop = transcriber.transcribe(desk_wav, args.others, "desktop")
+        desk_wav = extract_track(recording, track, Path(tmp) / f"{source}.wav")
+        print(f"Transcribing track {track} ({source} -> {label}) ...", flush=True)
+        desktop = transcriber.transcribe(desk_wav, label, source)
 
         if args.diarize:
             token = args.hf_token or os.environ.get("HF_TOKEN")
             turns = diarize(desk_wav, args.num_speakers, token)
-            desktop = split_by_speaker(desktop, turns, default=args.others)
+            desktop = split_by_speaker(desktop, turns, default=label)
 
-    if not args.keep_echo:
+    if mic and not args.keep_echo:
         mic = drop_bleed(mic, desktop)
 
     remote_speakers = sorted({u.speaker for u in desktop},
@@ -653,11 +673,12 @@ def process(recording: Path, args, transcriber: Engine) -> Path:
     turns = build_turns(mic + desktop)
 
     md_path.write_text(render_markdown(recording, turns, args.me, remote_speakers,
-                                       args.diarize, duration), encoding="utf-8")
+                                       args.diarize, duration, single), encoding="utf-8")
     json_path.write_text(json.dumps({
         "recording": str(recording),
         "duration_seconds": round(duration, 2),
-        "speakers": {"me": args.me, "remote": remote_speakers},
+        "mode": "single-track" if single else "two-track",
+        "speakers": {"me": None if single else args.me, "remote": remote_speakers},
         "utterances": [{k: (round(v, 2) if isinstance(v, float) else v)
                         for k, v in asdict(u).items() if k != "words"} for u in turns],
     }, indent=2), encoding="utf-8")

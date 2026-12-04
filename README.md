@@ -11,6 +11,8 @@ Turns a two-track OBS meeting recording into a timestamped, speaker-labelled tra
 - **Track 1** = your microphone → labelled with your name
 - **Track 2** = desktop audio → the other people on the call
 
+A recording with only **one** audio track also works: it's detected automatically and everyone, you included, is labelled `Speaker` (or `Speaker 1/2/…` with `--diarize`). Two tracks give better results, because your own voice gets your name.
+
 Everything runs locally. Output goes next to the recording: `<recording>.transcript.md` (for the LLM) and `<recording>.transcript.json`.
 
 ## What's in the repo
@@ -83,6 +85,8 @@ $HOME\transcribe-venv\Scripts\python meeting_transcribe.py "C:\...\recording.mkv
 ---
 
 ## OBS settings
+
+Single-track recordings work without any of this (see above); these settings are for the two-track setup.
 
 - **Edit → Advanced Audio Properties:** mic on **Track 1 only**, Desktop Audio on **Track 2 only**. By default OBS puts every source on Track 1, which would put everyone in your mic transcript.
 - **Settings → Output:** Output Mode **Advanced**. Under Recording, tick Audio Tracks **1 and 2**, and record to **MKV** (FLV can only hold one audio track).
