@@ -710,7 +710,7 @@ def main():
     p.add_argument("--threads", type=int, help="CPU threads for whisper.cpp")
     p.add_argument("--compute-type", default="auto", help="faster-whisper only, e.g. int8")
     p.add_argument("--language", default="en", help="language code, or 'auto' to detect (default: %(default)s)")
-    p.add_argument("--prompt", help="context to prime spelling, e.g. 'Liaison, Outcomes CRM, OpenSpec, PR review'")
+    p.add_argument("--prompt", help="context to prime spelling, e.g. 'Kubernetes, PostgreSQL, OpenSpec, PR review'")
     p.add_argument("--hotwords", help="comma-separated names/terms to bias toward")
     p.add_argument("--diarize", action="store_true", help="split desktop audio into Speaker 1/2/... (needs pyannote.audio + HF_TOKEN)")
     p.add_argument("--num-speakers", type=int, help="exact number of remote speakers, if known (improves --diarize)")

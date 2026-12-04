@@ -91,7 +91,7 @@ $HOME\transcribe-venv\Scripts\python meeting_transcribe.py "C:\...\recording.mkv
 
 | Option | What it does |
 |---|---|
-| `--prompt "Liaison, Outcomes, OpenSpec"` | Helps Whisper spell names and jargon |
+| `--prompt "Kubernetes, PostgreSQL, OpenSpec"` | Helps Whisper spell names and jargon |
 | `--watch DIR` | Keep running and transcribe each new recording once OBS finishes it |
 | `--engine whisper.cpp / openvino / faster-whisper` | Force an engine instead of auto |
 | `--device cpu` / `--device npu` | Force CPU, or use the NPU on Core Ultra laptops (OpenVINO only) |
