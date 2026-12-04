@@ -73,7 +73,7 @@ Nothing is installed system-wide. Everything lives in your user folder.
 
 The first run downloads Python packages (including OpenVINO and a bundled ffmpeg) and the model into your user profile. To compare engines on the iGPU, add `--engine openvino` or `--engine whisper.cpp`.
 
-**Without uv**, using the Python that's already installed:
+**Without uv**, using the Python that's already installed (must be 3.10–3.14; 3.15 isn't supported yet because onnxruntime has no wheels for it):
 ```powershell
 python -m venv $HOME\transcribe-venv
 $HOME\transcribe-venv\Scripts\pip install faster-whisper imageio-ffmpeg openvino-genai

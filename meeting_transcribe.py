@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"  # onnxruntime (via faster-whisper) has no cp315 wheels yet; lift once it does
 # dependencies = [
 #   "faster-whisper>=1.1",
 #   "imageio-ffmpeg>=0.5",
