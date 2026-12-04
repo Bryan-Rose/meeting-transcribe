@@ -716,7 +716,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("recordings", nargs="*", type=Path, help="OBS recording(s) to transcribe")
     p.add_argument("--watch", type=Path, metavar="DIR", help="keep running and transcribe new recordings in DIR")
-    p.add_argument("--me", default="Bryan", help="label for your mic track (default: %(default)s)")
+    p.add_argument("--me", default="Me", help="label for your mic track (default: %(default)s)")
     p.add_argument("--others", default="Remote", help="label for desktop audio without --diarize (default: %(default)s)")
     p.add_argument("--mic-track", type=int, default=1, help="OBS track number of your mic (default: %(default)s)")
     p.add_argument("--desktop-track", type=int, default=2, help="OBS track number of desktop audio (default: %(default)s)")

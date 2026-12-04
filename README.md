@@ -3,7 +3,7 @@
 Turns a two-track OBS meeting recording into a timestamped, speaker-labelled transcript to give to an LLM:
 
 ```
-[00:00:01] Bryan: Hey everyone, can you hear me?
+[00:00:01] Me: Hey everyone, can you hear me?
 
 [00:00:04] Remote: Yep, loud and clear.
 ```
@@ -63,12 +63,12 @@ On the first run it downloads the Whisper model (`ggml-large-v3-turbo.bin`, ~1.6
 
 Nothing is installed system-wide. Everything lives in your user folder.
 
-1. Download `uv-x86_64-pc-windows-msvc.zip` from https://github.com/astral-sh/uv/releases and extract it, e.g. to `C:\Users\Bryan\tools\uv\`.
-2. Download this repo (**Code → Download ZIP**, or `git clone`) to e.g. `C:\Users\Bryan\tools\meeting-transcribe\`.
+1. Download `uv-x86_64-pc-windows-msvc.zip` from https://github.com/astral-sh/uv/releases and extract it, e.g. to `$HOME\tools\uv\`.
+2. Download this repo (**Code → Download ZIP**, or `git clone`) to e.g. `$HOME\tools\meeting-transcribe\`.
 3. Optional, for the Vulkan engine: download `whisper-cli-vulkan-windows-x64.zip` from Releases and extract it into that folder, so you have `...\meeting-transcribe\whisper-bin\whisper-cli.exe`. Without it, the script uses OpenVINO on the iGPU instead.
 4. Run (PowerShell):
    ```powershell
-   C:\Users\Bryan\tools\uv\uv.exe run C:\Users\Bryan\tools\meeting-transcribe\meeting_transcribe.py "C:\Users\Bryan\Videos\2026-12-04 09-00-00.mkv"
+   $HOME\tools\uv\uv.exe run $HOME\tools\meeting-transcribe\meeting_transcribe.py "$HOME\Videos\2026-12-04 09-00-00.mkv"
    ```
 
 The first run downloads Python packages (including OpenVINO and a bundled ffmpeg) and the model into your user profile. To compare engines on the iGPU, add `--engine openvino` or `--engine whisper.cpp`.
@@ -101,7 +101,7 @@ Single-track recordings work without any of this (see above); these settings are
 | `--device cpu` / `--device npu` | Force CPU, or use the NPU on Core Ultra laptops (OpenVINO only) |
 | `--model NAME_OR_PATH` | Defaults: `large-v3-turbo` (whisper.cpp, faster-whisper), `distil-large-v3` (OpenVINO, English only). `large-v3` = most accurate, multilingual |
 | `--diarize` | Split remote voices into Speaker 1/2/… (run with `uv run --with pyannote.audio` and set `HF_TOKEN`) |
-| `--me NAME` / `--others NAME` | Speaker labels (defaults: Bryan / Remote) |
+| `--me NAME` / `--others NAME` | Speaker labels (defaults: Me / Remote) |
 | `--whisper-cpp PATH` | Use a `whisper-cli` somewhere else (or set `WHISPER_CPP`) |
 
 whisper.cpp is MIT-licensed; its license ships inside each release archive.
