@@ -11,6 +11,8 @@ Turns a two-track OBS meeting recording into a timestamped, speaker-labelled tra
 - **Track 1** = your microphone → labelled with your name
 - **Track 2** = desktop audio → the other people on the call
 
+**No OBS?** `--record` records your mic and system audio directly and transcribes while the meeting is going (see [Recording without OBS](#recording-without-obs)).
+
 A recording with only **one** audio track also works: it's detected automatically and everyone, you included, is labelled `Speaker` (or `Speaker 1/2/…` with `--diarize`). Two tracks give better results, because your own voice gets your name.
 
 Everything runs locally. Output goes next to the recording: `<recording>.transcript.md` (for the LLM) and `<recording>.transcript.json`.
@@ -84,6 +86,19 @@ $HOME\transcribe-venv\Scripts\python meeting_transcribe.py "C:\...\recording.mkv
 
 ---
 
+## Recording without OBS
+
+```bash
+uv run meeting_transcribe.py --record
+```
+
+- Records your default mic (→ `--me`) and everything your default speakers/headset play (→ desktop audio, the other people), straight from the sound devices. Works on Linux (PipeWire/PulseAudio) and Windows, with no admin rights or drivers.
+- Transcribes as it goes: every ~30 seconds or so (at a pause), new speech is transcribed and `<date time>.transcript.md` in the current folder (or `--out-dir`) is rewritten. Press **Ctrl+C** when the meeting ends; the transcript is done a few seconds later.
+- Saves the audio as a two-track `<date time>.mka` next to it, so you can re-run it later (e.g. with a different model or `--diarize`). While recording, the audio is in two `.wav` files that stay readable if anything crashes.
+- With `--diarize`, speakers are split once at the end (that needs the whole recording).
+- "System audio" means **all** of it: mute music or games during the meeting, or they end up in the transcript.
+- `--list-devices` shows the device names; pick others with `--mic NAME` / `--speaker NAME` (part of the name is enough). If you switch headsets mid-call, the recording stays on the devices it started with.
+
 ## OBS settings
 
 Single-track recordings work without any of this (see above); these settings are for the two-track setup.
@@ -97,6 +112,8 @@ Single-track recordings work without any of this (see above); these settings are
 |---|---|
 | `--prompt "Kubernetes, PostgreSQL, OpenSpec"` | Helps Whisper spell names and jargon |
 | `--watch DIR` | Keep running and transcribe each new recording once OBS finishes it |
+| `--record` | Record mic + system audio directly (no OBS) and transcribe live; Ctrl+C to stop |
+| `--list-devices` / `--mic NAME` / `--speaker NAME` | Show or pick the devices `--record` uses |
 | `--engine whisper.cpp / openvino / faster-whisper` | Force an engine instead of auto |
 | `--device cpu` / `--device npu` | Force CPU, or use the NPU on Core Ultra laptops (OpenVINO only) |
 | `--model NAME_OR_PATH` | Defaults: `large-v3-turbo` (whisper.cpp, faster-whisper), `distil-large-v3` (OpenVINO, English only). `large-v3` = most accurate, multilingual |

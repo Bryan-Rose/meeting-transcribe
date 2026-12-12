@@ -4,11 +4,13 @@
 # dependencies = [
 #   "faster-whisper>=1.1",
 #   "imageio-ffmpeg>=0.5",
+#   "soundcard>=0.4.6",
 #   "openvino-genai>=2025.1; sys_platform == 'win32'",
 # ]
 # ///
 """
-Transcribe a two-track OBS meeting recording into an LLM-ready transcript.
+Transcribe a two-track OBS meeting recording into an LLM-ready transcript,
+or (with --record) record your mic and system audio directly and transcribe live.
 
   Track 1 = your microphone      -> labelled with your name (--me)
   Track 2 = desktop audio        -> other participants ("Remote", or
@@ -32,6 +34,7 @@ Engines (picked automatically; override with --engine):
 Usage
   uv run meeting_transcribe.py ~/Videos/2026-12-02_10-00-00.mkv
   uv run meeting_transcribe.py --watch ~/Videos            # process new recordings as they finish
+  uv run meeting_transcribe.py --record                    # no OBS: record + transcribe live, Ctrl+C to stop
   HF_TOKEN=hf_xxx uv run --with pyannote.audio meeting_transcribe.py --diarize rec.mkv
 
 Uses ffmpeg from PATH if present, otherwise the copy bundled with imageio-ffmpeg
@@ -202,16 +205,24 @@ class Engine:
         raise NotImplementedError
 
     def transcribe(self, wav: Path, speaker: str, source: str) -> list[Utterance]:
-        audio = load_wav(wav)
+        return self.transcribe_audio(load_wav(wav), speaker, source)
+
+    def transcribe_audio(self, audio, speaker: str, source: str, offset: float = 0.0,
+                         quiet: bool = False) -> list[Utterance]:
+        """Transcribe the speech in `audio`; `offset` (seconds) is where it starts in the recording."""
         pieces = speech_pieces(audio, self.max_piece_seconds)
-        total = sum(len(p.audio) for p in pieces) / SAMPLE_RATE
-        print(f"  {total / 60:.1f} min of speech found in {len(audio) / SAMPLE_RATE / 60:.1f} min of audio",
-              flush=True)
+        if not quiet:
+            total = sum(len(p.audio) for p in pieces) / SAMPLE_RATE
+            print(f"  {total / 60:.1f} min of speech found in {len(audio) / SAMPLE_RATE / 60:.1f} min of audio",
+                  flush=True)
         out: list[Utterance] = []
         for piece in pieces:
             utts = remap(self.transcribe_array(piece.audio), piece)
             for u in utts:
                 u.speaker, u.source = speaker, source
+                u.start, u.end = u.start + offset, u.end + offset
+                for w in u.words:
+                    w.start, w.end = w.start + offset, w.end + offset
                 print(f"  [{source}] {fmt_ts(u.start)} {u.text[:70]}", flush=True)
             out.extend(utts)
         return out
@@ -459,17 +470,24 @@ def make_engine(args) -> Engine:
 # --------------------------------------------------------------------------- diarization (optional)
 
 
-def diarize(wav: Path, num_speakers: int | None, token: str | None) -> list[tuple[float, float, str]]:
-    """Return [(start, end, label)] speaker turns for the desktop (or only) track using pyannote."""
+def check_diarize(token: str | None) -> None:
+    """Exit with a clear message if --diarize can't run (missing package or token)."""
     try:
-        import torch
-        from pyannote.audio import Pipeline
+        import torch  # noqa: F401
+        from pyannote.audio import Pipeline  # noqa: F401
     except ImportError:
         sys.exit("--diarize needs pyannote.audio: run with `uv run --with pyannote.audio ...` "
                  "or `pip install pyannote.audio`.")
     if not token:
         sys.exit("--diarize needs a Hugging Face token (set HF_TOKEN or pass --hf-token). "
                  "Accept the model terms at https://huggingface.co/pyannote/speaker-diarization-community-1 first.")
+
+
+def diarize(wav: Path, num_speakers: int | None, token: str | None) -> list[tuple[float, float, str]]:
+    """Return [(start, end, label)] speaker turns for the desktop (or only) track using pyannote."""
+    check_diarize(token)
+    import torch
+    from pyannote.audio import Pipeline
 
     # "cuda" also covers AMD GPUs with a ROCm build of torch; "xpu" is Intel Arc / Core Ultra iGPUs.
     if torch.cuda.is_available():
@@ -548,7 +566,8 @@ def _norm(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9']+", text.lower()))
 
 
-def drop_bleed(mic: list[Utterance], desktop: list[Utterance], threshold: float = 0.6) -> list[Utterance]:
+def drop_bleed(mic: list[Utterance], desktop: list[Utterance], threshold: float = 0.6,
+               quiet: bool = False) -> list[Utterance]:
     """
     If you're on speakers instead of headphones, your mic also picks up the other
     people, so their words appear twice. Drop mic utterances that closely match
@@ -566,7 +585,7 @@ def drop_bleed(mic: list[Utterance], desktop: list[Utterance], threshold: float 
                 dropped += 1
                 continue
         kept.append(m)
-    if dropped:
+    if dropped and not quiet:
         print(f"Removed {dropped} mic segment(s) that were echoes of desktop audio.", flush=True)
     return kept
 
@@ -594,8 +613,9 @@ def fmt_ts(seconds: float) -> str:
 
 
 def render_markdown(recording: Path, turns: list[Utterance], me: str, remote_speakers: list[str],
-                    diarized: bool, duration: float, single: bool = False) -> str:
-    recorded = dt.datetime.fromtimestamp(recording.stat().st_mtime - duration)
+                    diarized: bool, duration: float, single: bool = False,
+                    recorded: dt.datetime | None = None) -> str:
+    recorded = recorded or dt.datetime.fromtimestamp(recording.stat().st_mtime - duration)
     if single:
         who, source = ("participants, including the person who recorded this meeting",
                        "a single mixed audio track")
@@ -674,15 +694,23 @@ def process(recording: Path, args, transcriber: Engine) -> Path:
             turns = diarize(desk_wav, args.num_speakers, token)
             desktop = split_by_speaker(desktop, turns, default=label)
 
+    write_outputs(recording, md_path, json_path, mic, desktop, args, duration, single)
+    print(f"Wrote {md_path}", flush=True)
+    return md_path
+
+
+def write_outputs(recording: Path, md_path: Path, json_path: Path, mic: list[Utterance],
+                  desktop: list[Utterance], args, duration: float, single: bool,
+                  recorded: dt.datetime | None = None, quiet: bool = False) -> None:
     if mic and not args.keep_echo:
-        mic = drop_bleed(mic, desktop)
+        mic = drop_bleed(mic, desktop, quiet=quiet)
 
     remote_speakers = sorted({u.speaker for u in desktop},
                              key=lambda s: (len(s), s))  # Speaker 2 before Speaker 10
     turns = build_turns(mic + desktop)
 
     md_path.write_text(render_markdown(recording, turns, args.me, remote_speakers,
-                                       args.diarize, duration, single), encoding="utf-8")
+                                       args.diarize, duration, single, recorded), encoding="utf-8")
     json_path.write_text(json.dumps({
         "recording": str(recording),
         "duration_seconds": round(duration, 2),
@@ -691,6 +719,186 @@ def process(recording: Path, args, transcriber: Engine) -> Path:
         "utterances": [{k: (round(v, 2) if isinstance(v, float) else v)
                         for k, v in asdict(u).items() if k != "words"} for u in turns],
     }, indent=2), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- live recording (no OBS)
+#
+# Records your mic and the system audio (whatever your speakers/headset play) straight
+# from the sound devices, and transcribes while the meeting is still going: whenever a
+# track has enough new audio, it's cut at a pause, transcribed, and the transcript file
+# is rewritten. On Ctrl+C the rest is transcribed and both tracks are saved as one
+# two-track .mka (track 1 = mic, track 2 = desktop), so it can be re-run later.
+
+LIVE_BLOCK = SAMPLE_RATE // 2       # capture in 0.5 s blocks
+LIVE_MIN_CHUNK = 30 * SAMPLE_RATE   # wait for this much new audio before transcribing
+LIVE_MAX_CHUNK = 120 * SAMPLE_RATE  # cut here even without a pause (someone talks nonstop)
+
+
+def soundcard_module():
+    try:
+        import soundcard
+    except Exception as e:  # on Linux this also fails when PulseAudio/PipeWire's libpulse is missing
+        sys.exit(f"Recording needs the soundcard package and a working sound system: {e}")
+    return soundcard
+
+
+def list_devices() -> None:
+    sc = soundcard_module()
+    print("Microphones (--mic NAME):")
+    for m in sc.all_microphones():
+        print(f"  {m.name}")
+    print("Speakers (--speaker NAME; what they play is recorded as desktop audio):")
+    for s in sc.all_speakers():
+        print(f"  {s.name}")
+    print(f"Defaults: mic '{sc.default_microphone().name}', speaker '{sc.default_speaker().name}'")
+
+
+class LiveTrack:
+    """One capture device, recorded on its own thread into a WAV file and a queue of blocks."""
+
+    def __init__(self, device, wav: Path):
+        import queue
+        import threading
+
+        self.device, self.wav = device, wav
+        self.blocks: queue.Queue = queue.Queue()
+        self.stop = threading.Event()
+        self.error: Exception | None = None
+        self.frames = 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        import numpy as np
+
+        try:
+            with wave.open(str(self.wav), "wb") as wf, \
+                    self.device.recorder(samplerate=SAMPLE_RATE, channels=1) as rec:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                while not self.stop.is_set():
+                    block = rec.record(numframes=LIVE_BLOCK).reshape(-1).astype(np.float32)
+                    # wave rewrites the header on every write, so the file stays readable after a crash
+                    wf.writeframes((np.clip(block, -1.0, 1.0) * 32767).astype("<i2").tobytes())
+                    self.frames += len(block)
+                    self.blocks.put(block)
+        except Exception as e:
+            self.error = e
+
+
+def find_cut(audio, final: bool = False) -> int:
+    """How many samples of new audio to transcribe now, ending at a pause so no word is split (0 = wait)."""
+    n = len(audio)
+    if final:
+        return n
+    if n < LIVE_MIN_CHUNK:
+        return 0
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    regions = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=500, speech_pad_ms=400))
+    if not regions:
+        return n - SAMPLE_RATE  # only silence; keep the last second in case speech is starting
+    if regions[-1]["end"] < n:
+        return regions[-1]["end"]  # quiet right now: cut after the last speech
+    pauses = [a["end"] for a, b in zip(regions, regions[1:]) if b["start"] > a["end"]]
+    if pauses:
+        return pauses[-1]
+    return n if n >= LIVE_MAX_CHUNK else 0
+
+
+def record_live(args, transcriber: Engine) -> Path:
+    import numpy as np
+
+    token = args.hf_token or os.environ.get("HF_TOKEN")
+    if args.diarize:
+        check_diarize(token)  # fail now, not after the meeting
+    sc = soundcard_module()
+    mic_dev = sc.get_microphone(args.mic) if args.mic else sc.default_microphone()
+    speaker = sc.get_speaker(args.speaker) if args.speaker else sc.default_speaker()
+    desk_dev = sc.get_microphone(speaker.name, include_loopback=True)
+
+    started = dt.datetime.now()
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else Path.cwd()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{started:%Y-%m-%d %H-%M-%S}"
+    recording = out_dir / f"{stem}.mka"
+    md_path = out_dir / f"{stem}.transcript.md"
+    json_path = out_dir / f"{stem}.transcript.json"
+
+    tracks = {"mic": LiveTrack(mic_dev, out_dir / f"{stem}.mic.wav"),
+              "desktop": LiveTrack(desk_dev, out_dir / f"{stem}.desktop.wav")}
+    labels = {"mic": args.me, "desktop": args.others}
+    pending = {k: np.zeros(0, dtype=np.float32) for k in tracks}  # captured, not yet transcribed
+    done = {k: 0 for k in tracks}                                  # samples already transcribed
+    utts: dict[str, list[Utterance]] = {k: [] for k in tracks}
+
+    def step(final: bool = False) -> bool:
+        changed = False
+        for k, t in tracks.items():
+            blocks = []
+            while not t.blocks.empty():
+                blocks.append(t.blocks.get())
+            if blocks:
+                pending[k] = np.concatenate([pending[k], *blocks])
+            cut = find_cut(pending[k], final)
+            if cut:
+                new = transcriber.transcribe_audio(pending[k][:cut], labels[k], k,
+                                                   offset=done[k] / SAMPLE_RATE, quiet=True)
+                utts[k] += new
+                pending[k], done[k] = pending[k][cut:], done[k] + cut
+                changed = True
+        return changed
+
+    def write(quiet: bool) -> None:
+        duration = max(t.frames for t in tracks.values()) / SAMPLE_RATE
+        write_outputs(recording, md_path, json_path, utts["mic"], utts["desktop"], args,
+                      duration, False, started, quiet)
+
+    print(f"\nRecording mic '{mic_dev.name}' -> {args.me}", flush=True)
+    print(f"Recording desktop '{desk_dev.name}' -> {args.others}", flush=True)
+    print(f"Transcript updates as you go: {md_path}\nPress Ctrl+C to stop.", flush=True)
+    # shortcut: tracks are aligned by start time only; fine for meeting-length recordings,
+    # add drift correction if mic and desktop ever disagree by more than a second or two.
+    for t in tracks.values():
+        t.thread.start()
+    try:
+        while True:
+            failed = [(k, t.error) for k, t in tracks.items() if t.error]
+            if failed:
+                for k, e in failed:
+                    print(f"!! {k} recording stopped: {e}", file=sys.stderr, flush=True)
+                break
+            if step():
+                write(quiet=True)
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+
+    print("\nStopping; transcribing the rest (Ctrl+C again aborts, the .wav files are kept) ...", flush=True)
+    for t in tracks.values():
+        t.stop.set()
+    for t in tracks.values():
+        t.thread.join(timeout=5)
+    step(final=True)
+
+    if args.diarize:
+        try:
+            turns = diarize(tracks["desktop"].wav, args.num_speakers, token)
+            utts["desktop"] = split_by_speaker(utts["desktop"], turns, default=args.others)
+        except Exception as e:  # keep the transcript even if diarization fails
+            print(f"!! diarization failed, keeping '{args.others}' labels: {e}", file=sys.stderr, flush=True)
+
+    try:
+        run([ffmpeg_exe(), "-nostdin", "-y", "-v", "error",
+             "-i", str(tracks["mic"].wav), "-i", str(tracks["desktop"].wav),
+             "-map", "0:a", "-map", "1:a", "-c:a", "flac", str(recording)])
+        for t in tracks.values():
+            t.wav.unlink()
+        print(f"Saved audio to {recording}", flush=True)
+    except Exception as e:
+        print(f"!! couldn't save {recording.name}, keeping the .wav files: {e}", file=sys.stderr, flush=True)
+
+    write(quiet=False)
     print(f"Wrote {md_path}", flush=True)
     return md_path
 
@@ -725,6 +933,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("recordings", nargs="*", type=Path, help="OBS recording(s) to transcribe")
     p.add_argument("--watch", type=Path, metavar="DIR", help="keep running and transcribe new recordings in DIR")
+    p.add_argument("--record", action="store_true",
+                   help="record your mic and system audio directly (no OBS), transcribing live; Ctrl+C to stop")
+    p.add_argument("--mic", metavar="NAME", help="--record: microphone to use (part of its name; default: system default)")
+    p.add_argument("--speaker", metavar="NAME", help="--record: output device whose sound is recorded as desktop audio")
+    p.add_argument("--list-devices", action="store_true", help="list microphones and speakers for --mic/--speaker")
     p.add_argument("--me", default="Me", help="label for your mic track (default: %(default)s)")
     p.add_argument("--others", default="Remote", help="label for desktop audio without --diarize (default: %(default)s)")
     p.add_argument("--mic-track", type=int, default=1, help="OBS track number of your mic (default: %(default)s)")
@@ -746,7 +959,8 @@ def main():
     p.add_argument("--num-speakers", type=int, help="exact number of remote speakers, if known (improves --diarize)")
     p.add_argument("--hf-token", help="Hugging Face token (or set HF_TOKEN)")
     p.add_argument("--keep-echo", action="store_true", help="don't remove mic segments that duplicate desktop audio")
-    p.add_argument("--out-dir", help="where to write transcripts (default: next to the recording)")
+    p.add_argument("--out-dir", help="where to write transcripts (default: next to the recording; "
+                                     "the current folder with --record)")
     args = p.parse_args()
 
     # Windows consoles/redirects may not be UTF-8; never crash on printing transcript text.
@@ -756,10 +970,18 @@ def main():
         except AttributeError:
             pass
 
-    if not args.recordings and not args.watch:
-        p.error("give one or more recordings, or --watch DIR")
+    if args.list_devices:
+        list_devices()
+        return
+    if args.record and (args.recordings or args.watch):
+        p.error("--record can't be combined with recordings or --watch")
+    if not args.recordings and not args.watch and not args.record:
+        p.error("give one or more recordings, --watch DIR, or --record")
 
     transcriber = make_engine(args)
+    if args.record:
+        record_live(args, transcriber)
+        return
     rc = 0
     for rec in args.recordings:
         try:
