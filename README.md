@@ -104,15 +104,26 @@ Single-track recordings work without any of this (see above); these settings are
 | `--me NAME` / `--others NAME` | Speaker labels (defaults: Me / Remote) |
 | `--whisper-cpp PATH` | Use a `whisper-cli` somewhere else (or set `WHISPER_CPP`) |
 
-### `--diarize` on an Intel iGPU
+### `--diarize` on a GPU
 
-On the CPU, diarizing takes a long time (over an hour for a 2-hour meeting on a laptop). On Intel Arc / Core Ultra iGPUs it can run on the GPU instead, using PyTorch's Intel (`xpu`) build. Older Iris Xe iGPUs aren't officially supported. Nothing needs admin rights, but the first run downloads a few GB.
+On the CPU, diarizing takes a long time (over an hour for a 2-hour meeting on a laptop). It can run on the GPU instead with a GPU build of PyTorch. The script prints `Diarizing ... on cuda` / `on xpu` when it uses the GPU, or `on cpu` if it doesn't.
 
-```powershell
-$env:HF_TOKEN = "hf_..."
-uv run --with "pyannote.audio>=4" --index https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match meeting_transcribe.py --diarize "C:\...\recording.mkv"
+**AMD GPU on Linux (ROCm, e.g. RX 6800).** No ROCm install needed; the PyTorch build bundles it. The first run downloads ~6 GB.
+```bash
+HF_TOKEN=hf_... uv run --with "pyannote.audio>=4" --with torch==2.11.0 --with torchaudio==2.11.0 \
+  --index https://download.pytorch.org/whl/rocm7.2 --index-strategy unsafe-best-match \
+  meeting_transcribe.py --diarize rec.mkv
 ```
 
-The script prints `Diarizing ... on xpu` when the GPU is used, or `on cpu` if it isn't. (`--index-strategy unsafe-best-match` is needed because PyTorch's index also hosts old copies of unrelated packages like `tqdm`.)
+**Intel Arc / Core Ultra iGPU on Windows (`xpu`).** Older Iris Xe iGPUs aren't officially supported. No admin rights needed; the first run downloads a few GB.
+```powershell
+$env:HF_TOKEN = "hf_..."
+uv run --with "pyannote.audio>=4" --with torch==2.11.0 --with torchaudio==2.11.0 --index https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match meeting_transcribe.py --diarize "C:\...\recording.mkv"
+```
+
+Why the extra flags:
+- `torch==2.11.0` / `torchaudio==2.11.0`: torchaudio's last release is 2.11, and it only loads with the matching torch.
+- `--index-strategy unsafe-best-match`: PyTorch's index also hosts old copies of unrelated packages like `tqdm`.
+- A "torchcodec is not installed correctly" warning is harmless: the script hands pyannote the audio in memory.
 
 whisper.cpp is MIT-licensed; its license ships inside each release archive.
