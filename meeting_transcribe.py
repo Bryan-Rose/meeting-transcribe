@@ -471,10 +471,19 @@ def diarize(wav: Path, num_speakers: int | None, token: str | None) -> list[tupl
         sys.exit("--diarize needs a Hugging Face token (set HF_TOKEN or pass --hf-token). "
                  "Accept the model terms at https://huggingface.co/pyannote/speaker-diarization-community-1 first.")
 
-    print("Diarizing (identifying distinct voices) ...", flush=True)
-    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1", token=token)
+    # "cuda" also covers AMD GPUs with a ROCm build of torch; "xpu" is Intel Arc / Core Ultra iGPUs.
     if torch.cuda.is_available():
-        pipeline.to(torch.device("cuda"))
+        device = "cuda"
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        device = "xpu"
+    else:
+        device = "cpu"
+    print(f"Diarizing (identifying distinct voices) on {device} ...", flush=True)
+    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1", token=token)
+    if device != "cpu":
+        pipeline.to(torch.device(device))
+        # The default of 1 leaves a GPU mostly idle; 32 is pyannote's usual batch size.
+        pipeline.embedding_batch_size = pipeline.segmentation_batch_size = 32
 
     # Hand pyannote the waveform directly rather than a path, which avoids
     # depending on its optional audio-decoding backend.
