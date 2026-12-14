@@ -117,30 +117,12 @@ Single-track recordings work without any of this (see above); these settings are
 | `--engine whisper.cpp / openvino / faster-whisper` | Force an engine instead of auto |
 | `--device cpu` / `--device npu` | Force CPU, or use the NPU on Core Ultra laptops (OpenVINO only) |
 | `--model NAME_OR_PATH` | Defaults: `large-v3-turbo` (whisper.cpp, faster-whisper), `distil-large-v3` (OpenVINO, English only). `large-v3` = most accurate, multilingual |
-| `--diarize` | Split remote voices into Speaker 1/2/… (run with `uv run --with pyannote.audio` and set `HF_TOKEN`) |
+| `--diarize` | Split remote voices into Speaker 1/2/… (see below) |
 | `--me NAME` / `--others NAME` | Speaker labels (defaults: Me / Remote) |
 | `--whisper-cpp PATH` | Use a `whisper-cli` somewhere else (or set `WHISPER_CPP`) |
 
-### `--diarize` on a GPU
+### `--diarize`
 
-On the CPU, diarizing takes a long time (over an hour for a 2-hour meeting on a laptop). It can run on the GPU instead with a GPU build of PyTorch. The script prints `Diarizing ... on cuda` / `on xpu` when it uses the GPU, or `on cpu` if it doesn't.
+Splits the desktop audio (or a single-track recording) into `Speaker 1`, `Speaker 2`, … in order of who talks first, up to 8 voices. It uses NVIDIA's [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) model, via a [community ONNX export](https://huggingface.co/wannaphong/Nemotron-3-Diarization-ONNX), on the CPU: a 30-minute meeting takes well under a minute. No GPU, token, or extra install. The first run downloads the model (~105 MB) once.
 
-**AMD GPU on Linux (ROCm, e.g. RX 6800).** No ROCm install needed; the PyTorch build bundles it. The first run downloads ~6 GB.
-```bash
-HF_TOKEN=hf_... uv run --with "pyannote.audio>=4" --with torch==2.11.0 --with torchaudio==2.11.0 \
-  --index https://download.pytorch.org/whl/rocm7.2 --index-strategy unsafe-best-match \
-  meeting_transcribe.py --diarize rec.mkv
-```
-
-**Intel Arc / Core Ultra iGPU on Windows (`xpu`).** Older Iris Xe iGPUs aren't officially supported. No admin rights needed; the first run downloads a few GB.
-```powershell
-$env:HF_TOKEN = "hf_..."
-uv run --with "pyannote.audio>=4" --with torch==2.11.0 --with torchaudio==2.11.0 --index https://download.pytorch.org/whl/xpu --index-strategy unsafe-best-match meeting_transcribe.py --diarize "C:\...\recording.mkv"
-```
-
-Why the extra flags:
-- `torch==2.11.0` / `torchaudio==2.11.0`: torchaudio's last release is 2.11, and it only loads with the matching torch.
-- `--index-strategy unsafe-best-match`: PyTorch's index also hosts old copies of unrelated packages like `tqdm`.
-- A "torchcodec is not installed correctly" warning is harmless: the script hands pyannote the audio in memory.
-
-whisper.cpp is MIT-licensed; its license ships inside each release archive.
+whisper.cpp is MIT-licensed; its license ships inside each release archive. The diarization model and the code in the script that runs it are under the OpenMDW-1.1 license (`LICENSE-OpenMDW-1.1`).

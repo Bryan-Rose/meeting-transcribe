@@ -35,7 +35,7 @@ Usage
   uv run meeting_transcribe.py ~/Videos/2026-12-02_10-00-00.mkv
   uv run meeting_transcribe.py --watch ~/Videos            # process new recordings as they finish
   uv run meeting_transcribe.py --record                    # no OBS: record + transcribe live, Ctrl+C to stop
-  HF_TOKEN=hf_xxx uv run --with pyannote.audio meeting_transcribe.py --diarize rec.mkv
+  uv run meeting_transcribe.py --diarize rec.mkv            # also split remote voices into Speaker 1/2/...
 
 Uses ffmpeg from PATH if present, otherwise the copy bundled with imageio-ffmpeg
 (so nothing needs installing system-wide, e.g. on a locked-down Windows laptop).
@@ -46,6 +46,7 @@ import argparse
 import datetime as dt
 import difflib
 import json
+import math
 import os
 import re
 import shutil
@@ -468,56 +469,207 @@ def make_engine(args) -> Engine:
 
 
 # --------------------------------------------------------------------------- diarization (optional)
+# NVIDIA Nemotron 3 Diarization (up to 8 speakers), run on the CPU through a community ONNX
+# export. The code below is a trimmed port of that export's diarize.py
+# (Copyright 2026 Joost Helfers, OpenMDW-1.1, see LICENSE-OpenMDW-1.1); keep the two in step.
+
+NEMOTRON_REPO = "wannaphong/Nemotron-3-Diarization-ONNX"
+NEMOTRON_REVISION = "fd1c2b082a83ea1ae82779ca30d165bd383c0eb6"  # pinned: this port mirrors that export
+NEMOTRON_FILES = ("preprocessor_core.onnx", "model.int8.onnx", "constants.npz")
 
 
-def check_diarize(token: str | None) -> None:
-    """Exit with a clear message if --diarize can't run (missing package or token)."""
-    try:
-        import torch  # noqa: F401
-        from pyannote.audio import Pipeline  # noqa: F401
-    except ImportError:
-        sys.exit("--diarize needs pyannote.audio: run with `uv run --with pyannote.audio ...` "
-                 "or `pip install pyannote.audio`.")
-    if not token:
-        sys.exit("--diarize needs a Hugging Face token (set HF_TOKEN or pass --hf-token). "
-                 "Accept the model terms at https://huggingface.co/pyannote/speaker-diarization-community-1 first.")
+def nemotron_files() -> dict[str, str]:
+    """Download the diarization model once (~105 MB) and return local paths."""
+    from huggingface_hub import hf_hub_download
+
+    return {f: hf_hub_download(NEMOTRON_REPO, f, revision=NEMOTRON_REVISION) for f in NEMOTRON_FILES}
 
 
-def diarize(wav: Path, num_speakers: int | None, token: str | None) -> list[tuple[float, float, str]]:
-    """Return [(start, end, label)] speaker turns for the desktop (or only) track using pyannote."""
-    check_diarize(token)
-    import torch
-    from pyannote.audio import Pipeline
+def _sigmoid(x):
+    import numpy as np
 
-    # "cuda" also covers AMD GPUs with a ROCm build of torch; "xpu" is Intel Arc / Core Ultra iGPUs.
-    if torch.cuda.is_available():
-        device = "cuda"
-    elif hasattr(torch, "xpu") and torch.xpu.is_available():
-        device = "xpu"
-    else:
-        device = "cpu"
-    print(f"Diarizing (identifying distinct voices) on {device} ...", flush=True)
-    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-community-1", token=token)
-    if device != "cpu":
-        pipeline.to(torch.device(device))
-        # The default of 1 leaves a GPU mostly idle; 32 is pyannote's usual batch size.
-        pipeline.embedding_batch_size = pipeline.segmentation_batch_size = 32
+    z = np.exp(-np.abs(x))  # never overflows
+    return np.where(x >= 0, 1.0 / (1.0 + z), z / (1.0 + z))
 
-    # Hand pyannote the waveform directly rather than a path, which avoids
-    # depending on its optional audio-decoding backend.
-    waveform = torch.from_numpy(load_wav(wav)).unsqueeze(0)
 
-    kwargs = {"num_speakers": num_speakers} if num_speakers else {}
-    output = pipeline({"waveform": waveform, "sample_rate": SAMPLE_RATE}, **kwargs)
-    annotation = getattr(output, "exclusive_speaker_diarization", None) or \
-        getattr(output, "speaker_diarization", output)
+def _topk(scores, k: int, axis: int):
+    """Indices of the k largest entries, ties toward the lower index."""
+    import numpy as np
 
-    # Relabel SPEAKER_00, SPEAKER_01... as Speaker 1, 2... in order of first appearance.
+    return np.take(np.argsort(-scores, axis=axis, kind="stable"), np.arange(k), axis=axis)
+
+
+class _SpeakerCache:
+    """Speaker memory carried between chunks: a FIFO of recent frames plus a compressed cache
+    of the most telling frames per speaker (port of Nemotron3DiarizationSpeakerCache)."""
+
+    def __init__(self, c: dict):
+        import numpy as np
+
+        self.num_speakers = int(c["num_speakers"])
+        self.factor = int(c["subsampling_factor"])
+        self.cache_len = int(c["speaker_cache_length"])
+        self.num_silence = int(c["speaker_cache_silence_frames_per_speaker"])
+        self.score_threshold = float(c["prediction_score_threshold"])
+        self.latest_boost = float(c["latest_frames_score_boost"])
+        self.silence_embeds = c["silence_embeds"].astype(np.float32)
+        self.fifo_len = int(c["fifo_length"])
+        self.update_period = int(c["speaker_cache_update_period"])
+        budget = self.cache_len // self.num_speakers - self.num_silence
+        self.min_positive = math.floor(budget * float(c["min_positive_scores_rate"]))
+        self.num_strong = math.floor(budget * float(c["strong_boost_rate"]))
+        self.num_weak = math.floor(budget * float(c["weak_boost_rate"]))
+        hidden = int(c["hidden_size"])
+        self.embeds = np.zeros((1, self.cache_len, hidden), np.float32)
+        self.probs = np.zeros((1, self.cache_len, self.num_speakers), np.float32)
+        self.fifo = np.zeros((1, self.fifo_len, hidden), np.float32)
+        self.n_cache = self.n_fifo = 0
+        self.compressed = False
+
+    def get_embeds(self):
+        import numpy as np
+
+        return np.concatenate([self.embeds[:, :self.n_cache], self.fifo[:, :self.n_fifo]], axis=1)
+
+    def update(self, chunk_embeds, chunk_logits, n_chunk: int):
+        import numpy as np
+
+        b, t, s = chunk_logits.shape
+        probs = _sigmoid(chunk_logits).reshape(b, t // self.factor, self.factor, s).mean(axis=2).astype(np.float32)
+        start = self.n_cache + self.n_fifo
+        fifo = np.concatenate([self.fifo[:, :self.n_fifo], chunk_embeds[:, start:start + n_chunk]], axis=1)
+        n = fifo.shape[1]
+        popped = 0 if n <= self.fifo_len else min(max(self.update_period, n - self.fifo_len), n)
+        if popped:
+            fifo_probs = probs[:, self.n_cache:self.n_cache + n]
+            stored = self.probs[:, :self.n_cache] if self.compressed else probs[:, :self.n_cache]
+            embeds = np.concatenate([self.embeds[:, :self.n_cache], fifo[:, :popped]], axis=1)
+            cprobs = np.concatenate([stored, fifo_probs[:, :popped]], axis=1)
+            fifo = fifo[:, popped:]
+            if embeds.shape[1] > self.cache_len:
+                embeds, cprobs = self._compress(embeds, cprobs)
+                self.compressed = True
+            self.n_cache = embeds.shape[1]
+            self.embeds[:, :self.n_cache] = embeds
+            self.probs[:, :self.n_cache] = cprobs
+        self.n_fifo = fifo.shape[1]
+        self.fifo[:, :self.n_fifo] = fifo
+
+    def _boost(self, scores, k: int, boost: float):
+        import numpy as np
+
+        if k <= 0:
+            return scores
+        idx = _topk(scores, k, axis=1)
+        scores = scores.copy()
+        np.put_along_axis(scores, idx, np.take_along_axis(scores, idx, axis=1) + boost, axis=1)
+        return scores
+
+    def _compress(self, embeds, probs):
+        import numpy as np
+
+        b, n, s = probs.shape
+        th = self.score_threshold
+        log_p = np.log(np.clip(probs, th, None))
+        log_q = np.log(np.clip(1.0 - probs, th, None))
+        scores = log_p - log_q + log_q.sum(axis=-1, keepdims=True) - math.log(0.5)
+        speech = probs > 0.5
+        scores = np.where(speech, scores, -np.inf)
+        positive = scores > 0
+        enough = positive.sum(axis=1, keepdims=True) >= self.min_positive
+        scores = np.where(~positive & speech & enough, -np.inf, scores)
+        scores[:, self.cache_len:] += self.latest_boost
+        scores = self._boost(scores, self.num_strong, -2.0 * math.log(0.5))
+        scores = self._boost(scores, self.num_weak, -math.log(0.5))
+        scores = np.pad(scores, ((0, 0), (0, self.num_silence), (0, 0)), constant_values=np.inf)
+        embeds = np.concatenate([embeds, np.broadcast_to(self.silence_embeds.reshape(1, 1, -1), (b, 1, embeds.shape[-1]))], axis=1)
+        probs = np.pad(probs, ((0, 0), (0, 1), (0, 0)))
+        n_scored = n + self.num_silence
+        sentinel = n_scored * s
+        flat = scores.transpose(0, 2, 1).reshape(b, -1)
+        idx = _topk(flat, self.cache_len, axis=1)
+        idx = np.where(np.take_along_axis(flat, idx, axis=1) == -np.inf, sentinel, idx)
+        idx = np.sort(idx, axis=1)
+        frames = np.where(idx == sentinel, n, np.minimum(idx % n_scored, n))
+        rows = np.arange(b)[:, None]
+        return embeds[rows, frames], probs[rows, frames]
+
+
+def _log_mel(preprocessor, audio):
+    """128-bin log-mel at 10 ms hops, in ~60 s windows so memory stays flat on long files."""
+    import numpy as np
+
+    hop, n_fft, window = 160, 512, 6000
+    n = len(audio)
+    total = 1 + n // hop
+    mel = np.empty((1, total, 128), np.float32)
+    start = 0
+    while start < total:
+        end = min(start + window, total)
+        raw_start = start * hop - n_fft // 2
+        raw_end = (end - 1) * hop - n_fft // 2 + n_fft
+        real_start = max(0, raw_start - 1)  # one real sample of lookback for preemphasis
+        real_end = max(real_start, min(n, raw_end))
+        seg = audio[real_start:real_end]
+        if raw_start - 1 >= 0:
+            pre = seg[1:] - 0.97 * seg[:-1]
+            content_start = raw_start
+        else:  # recording start: first sample kept as-is
+            pre = seg.copy()
+            pre[1:] -= 0.97 * seg[:-1]
+            content_start = 0
+        pre = np.pad(pre, (content_start - raw_start, raw_end - real_end))
+        (chunk,) = preprocessor.run(None, {"preemphasized": pre[None, :].astype(np.float32)})
+        mel[:, start:end] = chunk[:, :end - start]
+        start = end
+    mel[:, -1, :] = 0.0  # the reference masks the trailing frame
+    return mel
+
+
+def diarize(wav: Path) -> list[tuple[float, float, str]]:
+    """Return [(start, end, label)] speaker turns for the desktop (or only) track."""
+    import numpy as np
+    import onnxruntime as ort
+
+    files = nemotron_files()
+    print("Diarizing (identifying distinct voices) ...", flush=True)
+    cpu = ["CPUExecutionProvider"]
+    preprocessor = ort.InferenceSession(files["preprocessor_core.onnx"], providers=cpu)
+    model = ort.InferenceSession(files["model.int8.onnx"], providers=cpu)
+    c = dict(np.load(files["constants.npz"]))
+    factor, chunk_len, right = int(c["subsampling_factor"]), int(c["chunk_length"]), int(c["chunk_right_context"])
+
+    mel = _log_mel(preprocessor, load_wav(wav))
+    n_mel = mel.shape[1]
+    n_embeds = -(-n_mel // factor)
+    cache = _SpeakerCache(c)
+    logits = []
+    for s in range(0, n_embeds, chunk_len):  # 30.4 s chunks; the cache carries speakers across them
+        e = min(s + chunk_len, n_embeds)
+        mel_s, mel_e = s * factor, min((e + right) * factor, n_mel)
+        context = cache.get_embeds()
+        out, embeds = model.run(None, {
+            "chunk_mel": mel[:, mel_s:mel_e],
+            "chunk_mel_length": np.array(max(min(mel_e, n_mel - 1) - mel_s, 0), np.int64),
+            "context_embeds": context,
+            "context_length": np.array(context.shape[1], np.int64),
+        })
+        cache.update(embeds, out, e - s)
+        logits.append(out[:, context.shape[1] * factor:(context.shape[1] + e - s) * factor])
+    if not logits:
+        return []
+    active = _sigmoid(np.concatenate(logits, axis=1)[0, :n_mel]) > 0.5  # (10 ms frames, speakers)
+
+    # Speaker slots are already in order of first appearance; label the used ones Speaker 1, 2...
+    edges = np.diff(np.pad(active.astype(np.int8), ((1, 1), (0, 0))), axis=0)
     turns, names = [], {}
-    for turn, _, label in annotation.itertracks(yield_label=True):
-        names.setdefault(label, f"Speaker {len(names) + 1}")
-        turns.append((turn.start, turn.end, names[label]))
-    return sorted(turns)
+    for spk in range(active.shape[1]):
+        for a, b in zip(np.nonzero(edges[:, spk] == 1)[0], np.nonzero(edges[:, spk] == -1)[0]):
+            turns.append((a * 0.01, b * 0.01, spk))
+    turns.sort()
+    for _, _, spk in turns:
+        names.setdefault(spk, f"Speaker {len(names) + 1}")
+    return [(a, b, names[spk]) for a, b, spk in turns]
 
 
 def speaker_at(start: float, end: float, turns: list[tuple[float, float, str]], default: str) -> str:
@@ -690,8 +842,7 @@ def process(recording: Path, args, transcriber: Engine) -> Path:
         desktop = transcriber.transcribe(desk_wav, label, source)
 
         if args.diarize:
-            token = args.hf_token or os.environ.get("HF_TOKEN")
-            turns = diarize(desk_wav, args.num_speakers, token)
+            turns = diarize(desk_wav)
             desktop = split_by_speaker(desktop, turns, default=label)
 
     write_outputs(recording, md_path, json_path, mic, desktop, args, duration, single)
@@ -809,9 +960,8 @@ def find_cut(audio, final: bool = False) -> int:
 def record_live(args, transcriber: Engine) -> Path:
     import numpy as np
 
-    token = args.hf_token or os.environ.get("HF_TOKEN")
     if args.diarize:
-        check_diarize(token)  # fail now, not after the meeting
+        nemotron_files()  # download now, not after the meeting
     sc = soundcard_module()
     mic_dev = sc.get_microphone(args.mic) if args.mic else sc.default_microphone()
     speaker = sc.get_speaker(args.speaker) if args.speaker else sc.default_speaker()
@@ -883,7 +1033,7 @@ def record_live(args, transcriber: Engine) -> Path:
 
     if args.diarize:
         try:
-            turns = diarize(tracks["desktop"].wav, args.num_speakers, token)
+            turns = diarize(tracks["desktop"].wav)
             utts["desktop"] = split_by_speaker(utts["desktop"], turns, default=args.others)
         except Exception as e:  # keep the transcript even if diarization fails
             print(f"!! diarization failed, keeping '{args.others}' labels: {e}", file=sys.stderr, flush=True)
@@ -955,9 +1105,7 @@ def main():
     p.add_argument("--language", default="en", help="language code, or 'auto' to detect (default: %(default)s)")
     p.add_argument("--prompt", help="context to prime spelling, e.g. 'Kubernetes, PostgreSQL, OpenSpec, PR review'")
     p.add_argument("--hotwords", help="comma-separated names/terms to bias toward")
-    p.add_argument("--diarize", action="store_true", help="split desktop audio into Speaker 1/2/... (needs pyannote.audio + HF_TOKEN)")
-    p.add_argument("--num-speakers", type=int, help="exact number of remote speakers, if known (improves --diarize)")
-    p.add_argument("--hf-token", help="Hugging Face token (or set HF_TOKEN)")
+    p.add_argument("--diarize", action="store_true", help="split desktop audio into Speaker 1/2/... (up to 8 voices)")
     p.add_argument("--keep-echo", action="store_true", help="don't remove mic segments that duplicate desktop audio")
     p.add_argument("--out-dir", help="where to write transcripts (default: next to the recording; "
                                      "the current folder with --record)")
