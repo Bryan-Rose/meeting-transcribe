@@ -53,7 +53,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import warnings
 import wave
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -890,7 +892,26 @@ def soundcard_module():
         import soundcard
     except Exception as e:  # on Linux this also fails when PulseAudio/PipeWire's libpulse is missing
         sys.exit(f"Recording needs the soundcard package and a working sound system: {e}")
+    count_audio_glitches()
     return soundcard
+
+
+GLITCH_WARNING = "SoundcardRuntimeWarning"  # soundcard's "data discontinuity in recording" (WASAPI dropped frames)
+glitch_counts: dict[str, int] = {}          # recording thread name -> number of glitches
+
+
+def count_audio_glitches() -> None:
+    """Count soundcard's per-block discontinuity warnings instead of printing one for each (hundreds per meeting)."""
+    previous = warnings.showwarning
+
+    def show(message, category, filename, lineno, file=None, line=None):
+        if category.__name__ == GLITCH_WARNING:
+            name = threading.current_thread().name
+            glitch_counts[name] = glitch_counts.get(name, 0) + 1
+        else:
+            previous(message, category, filename, lineno, file, line)
+
+    warnings.showwarning = show
 
 
 def list_devices() -> None:
@@ -907,16 +928,15 @@ def list_devices() -> None:
 class LiveTrack:
     """One capture device, recorded on its own thread into a WAV file and a queue of blocks."""
 
-    def __init__(self, device, wav: Path):
+    def __init__(self, device, wav: Path, name: str):
         import queue
-        import threading
 
         self.device, self.wav = device, wav
         self.blocks: queue.Queue = queue.Queue()
         self.stop = threading.Event()
         self.error: Exception | None = None
         self.frames = 0
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def _run(self) -> None:
         import numpy as np
@@ -975,8 +995,8 @@ def record_live(args, transcriber: Engine) -> Path:
     md_path = out_dir / f"{stem}.transcript.md"
     json_path = out_dir / f"{stem}.transcript.json"
 
-    tracks = {"mic": LiveTrack(mic_dev, out_dir / f"{stem}.mic.wav"),
-              "desktop": LiveTrack(desk_dev, out_dir / f"{stem}.desktop.wav")}
+    tracks = {"mic": LiveTrack(mic_dev, out_dir / f"{stem}.mic.wav", "mic"),
+              "desktop": LiveTrack(desk_dev, out_dir / f"{stem}.desktop.wav", "desktop")}
     labels = {"mic": args.me, "desktop": args.others}
     pending = {k: np.zeros(0, dtype=np.float32) for k in tracks}  # captured, not yet transcribed
     done = {k: 0 for k in tracks}                                  # samples already transcribed
@@ -1029,6 +1049,10 @@ def record_live(args, transcriber: Engine) -> Path:
         t.stop.set()
     for t in tracks.values():
         t.thread.join(timeout=5)
+    if glitch_counts:
+        summary = ", ".join(f"{k}: {n}" for k, n in sorted(glitch_counts.items()))
+        print(f"Note: the sound system dropped audio frames ({summary} glitches); "
+              "timestamps may drift by a few milliseconds.", flush=True)
     step(final=True)
 
     if args.diarize:
